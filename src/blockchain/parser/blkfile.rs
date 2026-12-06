@@ -50,6 +50,11 @@ impl BlkFile {
     }
 
     pub fn read_block(&mut self, offset: u64, coin: &CoinType) -> Result<Block> {
+        if offset < 4 {
+            return Err(
+                format!("An index record at offset {offset}, before the block size it names").into(),
+            );
+        }
         let reader = self.open()?;
         reader.seek(SeekFrom::Start(offset - 4))?;
         let block_size = reader.read_u32::<LittleEndian>()?;
@@ -109,6 +114,10 @@ impl BlkFile {
         let metadata = fs::metadata(path)?;
         let mut buffer = vec![0u8; metadata.len() as usize];
         xor_file.read_exact(&mut buffer)?;
+        if buffer.is_empty() {
+            warn!(target: "blkfile", "xor.dat is empty: reading the blk files unencrypted");
+            return Ok(None);
+        }
         debug!(target: "blkfile", "using key 0x{} from xor.dat", arr_to_hex(&buffer));
         Ok(Some(buffer))
     }
@@ -168,5 +177,28 @@ mod tests {
         assert!(
             BlkFile::parse_blk_index("invalid.dat", prefix, ext).is_none()
         );
+    }
+}
+
+#[cfg(test)]
+mod malformed {
+    use super::*;
+    use crate::blockchain::parser::types::{Bitcoin, CoinType};
+
+    #[test]
+    fn an_empty_xor_file_is_no_key() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::File::create(dir.path().join("xor.dat")).unwrap();
+        let key = BlkFile::read_xor_key(&dir.path().join("xor.dat")).unwrap();
+        assert!(key.is_none(), "an empty key file gave a key");
+    }
+
+    #[test]
+    fn an_offset_before_the_block_size_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("blk00000.dat");
+        std::fs::File::create(&path).unwrap();
+        let mut file = BlkFile::new(path, None);
+        assert!(file.read_block(2, &CoinType::from(Bitcoin)).is_err(), "an offset of 2 was read");
     }
 }

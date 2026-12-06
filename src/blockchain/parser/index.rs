@@ -40,7 +40,12 @@ impl ChainIndex {
         }
 
         let min_height = options.range.start;
-        let max_known_height = *block_index.keys().max().unwrap();
+        let max_known_height = match block_index.keys().max() {
+            Some(height) => *height,
+            None => {
+                return Err(format!("No block index record in {}", path.display()).into());
+            }
+        };
         let max_height = match options.range.end {
             Some(height) if height < max_known_height => height,
             Some(_) | None => max_known_height,
@@ -96,7 +101,9 @@ impl BlockIndexRecord {
     fn from(key: &[u8], values: &[u8]) -> Result<Self> {
         let mut reader = Cursor::new(values);
 
-        let block_hash: [u8; 32] = key.try_into().expect("leveldb: malformed blockhash");
+        let block_hash: [u8; 32] = key
+            .try_into()
+            .map_err(|_| format!("leveldb: a block index key of {} bytes, not 32", key.len()))?;
         let version = read_varint(&mut reader)?;
         let height = read_varint(&mut reader)?;
         let status = read_varint(&mut reader)?;
@@ -153,7 +160,7 @@ pub fn get_block_index(path: &Path) -> Result<HashMap<u64, BlockIndexRecord>> {
 
 #[inline]
 fn is_block_index_record(data: &[u8]) -> bool {
-    *data.first().unwrap() == b'b'
+    data.first() == Some(&b'b')
 }
 
 /// TODO: this is a wonky 1:1 translation from https://github.com/bitcoin/bitcoin
@@ -163,12 +170,12 @@ fn read_varint(reader: &mut Cursor<&[u8]>) -> Result<u64> {
     loop {
         let ch_data = reader.read_u8()?;
         if n > u64::MAX >> 7 {
-            panic!("size too large");
+            return Err("leveldb: a varint too large for 64 bits".into());
         }
         n = (n << 7) | (ch_data & 0x7F) as u64;
         if ch_data & 0x80 > 0 {
             if n == u64::MAX {
-                panic!("size too large");
+                return Err("leveldb: a varint too large for 64 bits".into());
             }
             n += 1;
         } else {
@@ -176,4 +183,76 @@ fn read_varint(reader: &mut Cursor<&[u8]>) -> Result<u64> {
         }
     }
     Ok(n)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::blockchain::proto::block::Block;
+    use crate::callbacks::Callback;
+    use crate::{BlockHeightRange, ParserOptions};
+
+    struct NoCallback;
+
+    impl Callback for NoCallback {
+        fn build_subcommand() -> clap::Command {
+            unimplemented!("a callback of the tests only")
+        }
+
+        fn new(_matches: &clap::ArgMatches) -> Result<Self> {
+            unimplemented!("a callback of the tests only")
+        }
+
+        fn on_start(&mut self, _block_height: u64) -> Result<()> {
+            Ok(())
+        }
+
+        fn on_block(&mut self, _block: &Block, _block_height: u64) -> Result<()> {
+            Ok(())
+        }
+
+        fn on_complete(&mut self, _block_height: u64) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    fn options(dir: &Path) -> ParserOptions {
+        ParserOptions {
+            callback: Box::new(NoCallback),
+            coin: crate::blockchain::parser::types::CoinType::from(
+                crate::blockchain::parser::types::Bitcoin,
+            ),
+            verify: false,
+            blockchain_dir: dir.to_path_buf(),
+            log_level_filter: log::LevelFilter::Error,
+            range: BlockHeightRange::new(0, None).unwrap(),
+        }
+    }
+
+    #[test]
+    fn a_block_index_key_that_is_not_32_bytes_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = DB::open(dir.path().join("index"), Options::default()).unwrap();
+        db.put(b"b", &[0x01, 0x02]).unwrap();
+        db.flush().unwrap();
+        db.close().unwrap();
+        assert!(get_block_index(&dir.path().join("index")).is_err(), "a 1-byte key was read as a block hash");
+    }
+
+    #[test]
+    fn an_index_without_any_block_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = DB::open(dir.path().join("index"), Options::default()).unwrap();
+        db.put(b"x", &[0x01]).unwrap();
+        db.flush().unwrap();
+        db.close().unwrap();
+        assert!(ChainIndex::new(&options(dir.path())).is_err(), "an empty index was accepted");
+    }
+
+    #[test]
+    fn a_varint_too_large_for_64_bits_is_an_error() {
+        let raw = [0x80u8; 12];
+        let mut reader = Cursor::new(&raw[..]);
+        assert!(read_varint(&mut reader).is_err(), "a 12-byte varint was accepted");
+    }
 }
