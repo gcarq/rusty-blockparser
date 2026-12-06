@@ -11,6 +11,15 @@ use crate::blockchain::proto::MerkleBranch;
 use crate::common::Result;
 use byteorder::{LittleEndian, ReadBytesExt};
 
+/// The largest block this parser reads, in bytes. Bitcoin's blocks stay below 4 MB; the other coins this parser
+/// knows use 1 MB. The size field of a blk file is not trusted: a corrupt one must not become an allocation.
+pub const MAX_BLOCK_SIZE: u32 = 8 * 1024 * 1024;
+
+/// The smallest a transaction input and a transaction output can be on the wire, in bytes. A count of them cannot be
+/// larger than the block that holds them divided by these, so the count is checked before anything is allocated.
+const MIN_INPUT_SIZE: u64 = 32 + 4 + 1 + 4; // outpoint, a one-byte script length, a sequence number
+const MIN_OUTPUT_SIZE: u64 = 8 + 1; // a value, a one-byte script length
+
 /// Trait for structured reading of blockchain data
 pub trait BlockchainRead: Read {
     #[inline]
@@ -20,8 +29,14 @@ pub trait BlockchainRead: Read {
         Ok(arr)
     }
 
+    /// Reads `count` bytes, refusing a count larger than the `limit` bytes the enclosing block can hold.
     #[inline]
-    fn read_u8_vec(&mut self, count: u32) -> Result<Vec<u8>> {
+    fn read_u8_vec(&mut self, count: u64, limit: u32) -> Result<Vec<u8>> {
+        if count > u64::from(limit) {
+            return Err(
+                format!("A length of {count} bytes in a block of {limit} bytes at most").into(),
+            );
+        }
         let mut arr = vec![0u8; count as usize];
         self.read_exact(arr.borrow_mut())?;
         Ok(arr)
@@ -29,16 +44,21 @@ pub trait BlockchainRead: Read {
 
     /// Reads a block as specified here: https://en.bitcoin.it/wiki/Protocol_specification#block
     fn read_block(&mut self, size: u32, coin: &CoinType) -> Result<Block> {
+        if size > MAX_BLOCK_SIZE {
+            return Err(
+                format!("A block of {size} bytes, above the limit of {MAX_BLOCK_SIZE}").into(),
+            );
+        }
         let header = self.read_block_header()?;
         // Parse AuxPow data if present
         let aux_pow_extension = match coin.aux_pow_activation_version {
             Some(version) if header.version >= version => {
-                Some(self.read_aux_pow_extension(coin.version_id)?)
+                Some(self.read_aux_pow_extension(coin.version_id, size)?)
             }
             _ => None,
         };
         let tx_count = VarUint::read_from(self)?;
-        let txs = self.read_txs(tx_count.value, coin.version_id)?;
+        let txs = self.read_txs(tx_count.value, coin.version_id, size)?;
         Ok(Block::new(size, header, aux_pow_extension, tx_count, txs))
     }
 
@@ -60,12 +80,12 @@ pub trait BlockchainRead: Read {
         })
     }
 
-    fn read_txs(&mut self, tx_count: u64, version_id: u8) -> Result<Vec<RawTx>> {
-        (0..tx_count).map(|_| self.read_tx(version_id)).collect()
+    fn read_txs(&mut self, tx_count: u64, version_id: u8, limit: u32) -> Result<Vec<RawTx>> {
+        (0..tx_count).map(|_| self.read_tx(version_id, limit)).collect()
     }
 
     /// Reads a transaction as specified here: https://en.bitcoin.it/wiki/Protocol_specification#tx
-    fn read_tx(&mut self, version_id: u8) -> Result<RawTx> {
+    fn read_tx(&mut self, version_id: u8, limit: u32) -> Result<RawTx> {
         let mut flags = 0u8;
         let version = self.read_u32::<LittleEndian>()?;
 
@@ -76,11 +96,11 @@ pub trait BlockchainRead: Read {
             // TODO: handle segwit data
             in_count = VarUint::read_from(self)?
         }
-        let inputs = self.read_tx_inputs(in_count.value)?;
+        let inputs = self.read_tx_inputs(in_count.value, limit)?;
 
         // Parse transaction outputs
         let out_count = VarUint::read_from(self)?;
-        let outputs = self.read_tx_outputs(out_count.value)?;
+        let outputs = self.read_tx_outputs(out_count.value, limit)?;
 
         // Check if the witness flag is present
         if flags & 1 > 0 {
@@ -88,7 +108,7 @@ pub trait BlockchainRead: Read {
                 let item_count = VarUint::read_from(self)?;
                 for _ in 0..item_count.value {
                     let witness_len = VarUint::read_from(self)?;
-                    let _ = self.read_u8_vec(witness_len.value as u32)?;
+                    let _ = self.read_u8_vec(witness_len.value, limit)?;
                 }
             }
         }
@@ -112,12 +132,19 @@ pub trait BlockchainRead: Read {
         Ok(TxOutpoint { txid, index })
     }
 
-    fn read_tx_inputs(&mut self, input_count: u64) -> Result<Vec<TxInput>> {
+    fn read_tx_inputs(&mut self, input_count: u64, limit: u32) -> Result<Vec<TxInput>> {
+        let most = u64::from(limit) / MIN_INPUT_SIZE;
+        if input_count > most {
+            return Err(format!(
+                "A transaction of {input_count} inputs, more than a block of {limit} bytes holds ({most} at most)"
+            )
+            .into());
+        }
         let mut inputs = Vec::with_capacity(input_count as usize);
         for _ in 0..input_count {
             let outpoint = self.read_tx_outpoint()?;
             let script_len = VarUint::read_from(self)?;
-            let script_sig = self.read_u8_vec(script_len.value as u32)?;
+            let script_sig = self.read_u8_vec(script_len.value, limit)?;
             let seq_no = self.read_u32::<LittleEndian>()?;
             inputs.push(TxInput {
                 outpoint,
@@ -129,12 +156,19 @@ pub trait BlockchainRead: Read {
         Ok(inputs)
     }
 
-    fn read_tx_outputs(&mut self, output_count: u64) -> Result<Vec<TxOutput>> {
+    fn read_tx_outputs(&mut self, output_count: u64, limit: u32) -> Result<Vec<TxOutput>> {
+        let most = u64::from(limit) / MIN_OUTPUT_SIZE;
+        if output_count > most {
+            return Err(format!(
+                "A transaction of {output_count} outputs, more than a block of {limit} bytes holds ({most} at most)"
+            )
+            .into());
+        }
         let mut outputs = Vec::with_capacity(output_count as usize);
         for _ in 0..output_count {
             let value = self.read_u64::<LittleEndian>()?;
             let script_len = VarUint::read_from(self)?;
-            let script_pubkey = self.read_u8_vec(script_len.value as u32)?;
+            let script_pubkey = self.read_u8_vec(script_len.value, limit)?;
             outputs.push(TxOutput {
                 value,
                 script_len,
@@ -156,8 +190,8 @@ pub trait BlockchainRead: Read {
     }
 
     /// Reads the additional AuxPow fields as specified here https://en.bitcoin.it/wiki/Merged_mining_specification#Aux_proof-of-work_block
-    fn read_aux_pow_extension(&mut self, version_id: u8) -> Result<AuxPowExtension> {
-        let coinbase_tx = self.read_tx(version_id)?;
+    fn read_aux_pow_extension(&mut self, version_id: u8, limit: u32) -> Result<AuxPowExtension> {
+        let coinbase_tx = self.read_tx(version_id, limit)?;
         let block_hash = sha256d::Hash::from_byte_array(self.read_256hash()?);
 
         let coinbase_branch = self.read_merkle_branch()?;
@@ -193,7 +227,9 @@ impl<R: Seek + Read> XorReader<R> {
     pub fn new(reader: R, xor_key: Option<Vec<u8>>) -> XorReader<R> {
         Self {
             reader,
-            xor_key,
+            // An empty key file, or an empty key handed in, is no key at all: XORing by nothing is the identity,
+            // and the modulo below would divide by zero.
+            xor_key: xor_key.filter(|key| !key.is_empty()),
             absolute_pos: 0,
         }
     }
@@ -412,7 +448,7 @@ mod tests {
         let inner = Cursor::new(raw_data);
         let mut reader = BufReader::with_capacity(200, inner);
         let txs: Vec<EvaluatedTx> = reader
-            .read_txs(1, 0x00)
+            .read_txs(1, 0x00, MAX_BLOCK_SIZE)
             .unwrap()
             .into_iter()
             .map(EvaluatedTx::from)
@@ -994,5 +1030,111 @@ mod tests {
                 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06,
             ]
         );
+    }
+}
+
+#[cfg(test)]
+mod malformed {
+    use super::*;
+    use crate::blockchain::parser::types::{Bitcoin, CoinType};
+    use std::io::Cursor;
+
+    /// A CompactSize, as a transaction or a script length writes it.
+    fn compact(n: u64, out: &mut Vec<u8>) {
+        if n < 0xfd {
+            out.push(n as u8);
+        } else if n <= 0xffff {
+            out.push(0xfd);
+            out.extend((n as u16).to_le_bytes());
+        } else if n <= 0xffff_ffff {
+            out.push(0xfe);
+            out.extend((n as u32).to_le_bytes());
+        } else {
+            out.push(0xff);
+            out.extend(n.to_le_bytes());
+        }
+    }
+
+    /// One input: the null outpoint, an empty script, a sequence number.
+    fn input(out: &mut Vec<u8>) {
+        out.extend([0u8; 32]);
+        out.extend([0xff; 4]);
+        out.push(0);
+        out.extend([0xff; 4]);
+    }
+
+    #[test]
+    fn a_length_larger_than_the_block_is_refused() {
+        let mut reader = Cursor::new(vec![0u8; 1_000]);
+        assert!(reader.read_u8_vec(1_000, 10).is_err(), "a 1,000-byte item in a 10-byte block was read");
+    }
+
+    #[test]
+    fn a_transaction_of_a_huge_number_of_inputs_is_refused() {
+        let mut bytes = 2u32.to_le_bytes().to_vec();
+        compact(1 << 40, &mut bytes); // no input follows: the count alone is refused
+        let mut reader = Cursor::new(bytes);
+        assert!(reader.read_tx(0, 1 << 20).is_err(), "2^40 inputs were accepted in a 1 MiB block");
+    }
+
+    #[test]
+    fn a_transaction_of_a_huge_number_of_outputs_is_refused() {
+        let mut bytes = 2u32.to_le_bytes().to_vec();
+        compact(1, &mut bytes);
+        input(&mut bytes);
+        compact(1 << 40, &mut bytes);
+        let mut reader = Cursor::new(bytes);
+        assert!(reader.read_tx(0, 1 << 20).is_err(), "2^40 outputs were accepted in a 1 MiB block");
+    }
+
+    #[test]
+    fn a_script_longer_than_the_block_is_refused() {
+        let mut bytes = 2u32.to_le_bytes().to_vec();
+        compact(1, &mut bytes);
+        bytes.extend([0u8; 32]);
+        bytes.extend([0xff; 4]);
+        compact((1 << 32) + 5, &mut bytes); // a length that used to be cut down to 32 bits
+        bytes.extend([0xaa; 5]);
+        bytes.extend([0xff; 4]);
+        compact(1, &mut bytes);
+        bytes.extend([0u8; 8]);
+        compact(0, &mut bytes);
+        bytes.extend([0u8; 4]);
+        let mut reader = Cursor::new(bytes);
+        let err = match reader.read_tx(0, 1 << 20) {
+            Ok(_) => panic!("a script of 2^32 + 5 bytes was accepted"),
+            Err(err) => err.to_string(),
+        };
+        assert!(err.contains("in a block of"), "the script was refused by something else: {err}");
+    }
+
+    #[test]
+    fn a_block_above_the_size_limit_is_refused() {
+        let coin = CoinType::from(Bitcoin);
+        let mut raw = vec![0u8; 80]; // a well-formed header
+        compact(0, &mut raw); // and no transaction
+        let mut reader = Cursor::new(raw);
+        assert!(reader.read_block(u32::MAX, &coin).is_err(), "a block of 4 GiB was accepted");
+    }
+
+    #[test]
+    fn an_empty_xor_key_reads_as_no_key() {
+        let mut reader = XorReader::new(Cursor::new(vec![1u8, 2, 3, 4]), Some(Vec::new()));
+        let mut got = [0u8; 4];
+        reader.read_exact(&mut got).unwrap();
+        assert_eq!(got, [1, 2, 3, 4], "an empty key changed the bytes");
+    }
+
+    #[test]
+    fn a_small_transaction_still_parses() {
+        let mut bytes = 2u32.to_le_bytes().to_vec();
+        compact(1, &mut bytes);
+        input(&mut bytes);
+        compact(1, &mut bytes);
+        bytes.extend(50_0000_0000u64.to_le_bytes());
+        compact(0, &mut bytes);
+        bytes.extend([0u8; 4]);
+        let mut reader = Cursor::new(bytes);
+        assert!(reader.read_tx(0, MAX_BLOCK_SIZE).is_ok(), "a valid transaction was refused");
     }
 }
