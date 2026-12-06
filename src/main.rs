@@ -1,81 +1,24 @@
 use clap::{Arg, Command};
-use std::boxed::Box;
-use std::fmt;
 use std::path::PathBuf;
 use std::process;
 
-use crate::blockchain::parser::BlockchainParser;
-use crate::blockchain::parser::chain::ChainStorage;
-use crate::blockchain::parser::types::{Bitcoin, CoinType};
-use crate::callbacks::Callback;
-use crate::callbacks::balances::Balances;
-use crate::callbacks::csvdump::CsvDump;
-use crate::callbacks::opreturn::OpReturn;
-use crate::callbacks::simplestats::SimpleStats;
-use crate::callbacks::unspentcsvdump::UnspentCsvDump;
-use crate::common::logger::SimpleLogger;
-use crate::common::{Result, utils};
+use rusty_blockparser::blockchain::parser::chain::ChainStorage;
+use rusty_blockparser::blockchain::parser::types::{Bitcoin, CoinType};
+use rusty_blockparser::blockchain::parser::BlockchainParser;
+use rusty_blockparser::callbacks::balances::Balances;
+use rusty_blockparser::callbacks::csvdump::CsvDump;
+use rusty_blockparser::callbacks::opreturn::OpReturn;
+use rusty_blockparser::callbacks::simplestats::SimpleStats;
+use rusty_blockparser::callbacks::unspentcsvdump::UnspentCsvDump;
+use rusty_blockparser::callbacks::Callback;
+use rusty_blockparser::common::logger::SimpleLogger;
+use rusty_blockparser::common::{utils, Result};
+use rusty_blockparser::{BlockHeightRange, ParserOptions};
 
-#[macro_use]
-extern crate log;
-extern crate chrono;
 #[macro_use]
 extern crate clap;
-extern crate bitcoin;
-extern crate byteorder;
-extern crate rayon;
-extern crate rusty_leveldb;
-extern crate seek_bufread;
-
-pub mod blockchain;
-pub mod callbacks;
-pub mod common;
-
-#[derive(Copy, Clone)]
-#[cfg_attr(test, derive(PartialEq, Debug))]
-pub struct BlockHeightRange {
-    start: u64,
-    end: Option<u64>,
-}
-
-impl BlockHeightRange {
-    pub fn new(start: u64, end: Option<u64>) -> Result<Self> {
-        if end.is_some() && start >= end.unwrap() {
-            return Err("--start value must be lower than --end value".into());
-        }
-        Ok(Self { start, end })
-    }
-
-    pub fn is_default(&self) -> bool {
-        self.start == 0 && self.end.is_none()
-    }
-}
-
-impl fmt::Display for BlockHeightRange {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        let end = match self.end {
-            Some(e) => e.to_string(),
-            None => String::from("HEAD"),
-        };
-        write!(f, "{}..{}", self.start, end)
-    }
-}
-
-/// Holds all available user arguments
-pub struct ParserOptions {
-    // Name of the callback which gets executed for each block. (See callbacks/mod.rs)
-    callback: Box<dyn Callback>,
-    // Holds the relevant coin parameters we need for parsing
-    coin: CoinType,
-    // Enable this if you want to check the chain index integrity and merkle root for each block.
-    verify: bool,
-    // Path to directory where blk.dat files are stored
-    blockchain_dir: PathBuf,
-    // Verbosity level, 0 = Error, 1 = Info, 2 = Debug, 3+ = Trace
-    log_level_filter: log::LevelFilter,
-    // Range which is considered for parsing
-    range: BlockHeightRange,
-}
+#[macro_use]
+extern crate log;
 
 fn command() -> Command {
     let coins = [
@@ -288,7 +231,7 @@ mod tests {
     fn test_args_blockchain_dir() {
         let args = ["rusty-blockparser", "simplestats"];
         let options = parse_args(command().get_matches_from(args)).unwrap();
-        let bitcoin: crate::blockchain::parser::types::CoinType = "bitcoin".parse().unwrap();
+        let bitcoin: rusty_blockparser::blockchain::parser::types::CoinType = "bitcoin".parse().unwrap();
         assert_eq!(
             options.blockchain_dir,
             utils::get_absolute_blockchain_dir(&bitcoin)
@@ -333,30 +276,21 @@ mod tests {
         let options = parse_args(command().get_matches_from(args)).unwrap();
         assert_eq!(
             options.range,
-            BlockHeightRange {
-                start: 0,
-                end: None
-            }
+            BlockHeightRange::new(0, None).unwrap()
         );
 
         let args = ["rusty-blockparser", "-s", "10", "simplestats"];
         let options = parse_args(command().get_matches_from(args)).unwrap();
         assert_eq!(
             options.range,
-            BlockHeightRange {
-                start: 10,
-                end: None
-            }
+            BlockHeightRange::new(10, None).unwrap()
         );
 
         let args = ["rusty-blockparser", "--start", "10", "simplestats"];
         let options = parse_args(command().get_matches_from(args)).unwrap();
         assert_eq!(
             options.range,
-            BlockHeightRange {
-                start: 10,
-                end: None
-            }
+            BlockHeightRange::new(10, None).unwrap()
         );
     }
 
@@ -366,20 +300,14 @@ mod tests {
         let options = parse_args(command().get_matches_from(args)).unwrap();
         assert_eq!(
             options.range,
-            BlockHeightRange {
-                start: 0,
-                end: Some(10)
-            }
+            BlockHeightRange::new(0, Some(10)).unwrap()
         );
 
         let args = ["rusty-blockparser", "--end", "10", "simplestats"];
         let options = parse_args(command().get_matches_from(args)).unwrap();
         assert_eq!(
             options.range,
-            BlockHeightRange {
-                start: 0,
-                end: Some(10)
-            }
+            BlockHeightRange::new(0, Some(10)).unwrap()
         );
     }
 
@@ -389,10 +317,7 @@ mod tests {
         let options = parse_args(command().get_matches_from(args)).unwrap();
         assert_eq!(
             options.range,
-            BlockHeightRange {
-                start: 1,
-                end: Some(2)
-            }
+            BlockHeightRange::new(1, Some(2)).unwrap()
         );
 
         let args = ["rusty-blockparser", "-s", "2", "-e", "1", "simplestats"];
