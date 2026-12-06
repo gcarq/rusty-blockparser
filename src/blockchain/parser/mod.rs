@@ -11,6 +11,8 @@ mod blkfile;
 pub mod chain;
 mod index;
 pub mod reader;
+#[cfg(test)]
+mod tests;
 pub mod types;
 
 /// Small struct to hold statistics together
@@ -56,7 +58,8 @@ impl BlockchainParser {
 
         self.on_start(self.cur_height)?;
 
-        for height in self.cur_height..self.chain_storage.max_height() {
+        // Inclusive: `max_height` is the height of the last block of the range, as `--end` documents.
+        for height in self.cur_height..=self.chain_storage.max_height() {
             let block = match self.chain_storage.get_block(height) {
                 Ok(block) => match block {
                     Some(block) => block,
@@ -74,12 +77,15 @@ impl BlockchainParser {
         self.on_complete(self.cur_height.saturating_sub(1))
     }
 
-    /// Returns number of remaining blocks
+    /// Returns number of remaining blocks, the last one of the range included
     #[inline]
     pub const fn remaining(&self) -> u64 {
-        self.chain_storage
-            .max_height()
-            .saturating_sub(self.cur_height)
+        let max_height = self.chain_storage.max_height();
+        if self.cur_height > max_height {
+            0
+        } else {
+            max_height - self.cur_height + 1
+        }
     }
 
     /// Triggers the on_start() callback and initializes state.
