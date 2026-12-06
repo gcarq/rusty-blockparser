@@ -170,6 +170,31 @@ cargo test
 
 *Tested on Gentoo Linux with rust-stable 1.85.0*
 
+## Using it as a library
+
+The parser is a library too (`src/lib.rs`), so a project of its own can read the `blk` files and take every block:
+
+```rust
+use rusty_blockparser::blockchain::parser::BlockchainParser;
+use rusty_blockparser::blockchain::parser::chain::ChainStorage;
+use rusty_blockparser::{BlockHeightRange, ParserOptions};
+
+let options = ParserOptions {
+    callback: Box::new(MyCallback::default()),  // implements callbacks::Callback
+    coin: CoinType::from(Bitcoin),
+    verify: false,
+    blockchain_dir: PathBuf::from("/path/to/blocks"),
+    log_level_filter: log::LevelFilter::Error,
+    range: BlockHeightRange::new(0, None)?,
+};
+let storage = ChainStorage::new(&options)?;
+let mut parser = BlockchainParser::new(options, storage);
+parser.start()?;
+```
+
+`on_block` receives each `Block` in order, after the longest chain is chosen. `tests/library.rs` is this example,
+compiled and run by `cargo test`. The binary is a command line over the same library.
+
 ## Memory Usage
 
 The required memory usage depends on the used callback:
